@@ -211,13 +211,15 @@ fn pcloud_error_status(code: u64) -> i32 {
     }
 }
 
-/// Reads a pCloud answer. pCloud reports errors in the body, as a non-zero `result`.
+/// Reads a pCloud answer. pCloud reports errors in the body, as a non-zero `result`; an
+/// answer without a numeric `result` isn't pCloud's and never counts as a success.
 fn parse_pcloud<T: DeserializeOwned>(body: &[u8], action: &str) -> FnResult<T> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
+    let unexpected = || {
         error!("{}: unexpected pCloud answer: {}", action, String::from_utf8_lossy(body));
         WithReturnCode::new(Error::msg(format!("{}: unexpected pCloud answer", action)), 502)
-    })?;
-    let code = value.get("result").and_then(Value::as_u64).unwrap_or(0);
+    };
+    let value: Value = serde_json::from_slice(body).map_err(|_| unexpected())?;
+    let code = value.get("result").and_then(Value::as_u64).ok_or_else(unexpected)?;
     if code != 0 {
         let message = value.get("error").and_then(Value::as_str).unwrap_or("unknown pCloud error");
         return Err(WithReturnCode::new(Error::msg(format!("{}: {}", action, message)), pcloud_error_status(code)));
@@ -440,6 +442,8 @@ mod tests {
         assert_eq!(500, other.1);
         let not_json = parse_pcloud::<Value>(b"<html>", "Error").unwrap_err();
         assert_eq!(502, not_json.1);
+        let no_result = parse_pcloud::<Value>(br#"{"error": "Service unavailable"}"#, "Error").unwrap_err();
+        assert_eq!(502, no_result.1);
 
         let token: TokenResponse = parse_pcloud(br#"{"result": 0, "access_token": "abc"}"#, "Error").unwrap();
         assert_eq!("abc", token.access_token);
