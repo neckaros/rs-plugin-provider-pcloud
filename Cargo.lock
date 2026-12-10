@@ -1797,10 +1797,11 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.25.3"
+version = "0.53.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47e2390872f53a6159b824c87d867bb0d6cbb662dd520f43ec6c41a9acc2f4c5"
+checksum = "82ed65090cb0379f659f0d02c27c17b31a5ed78ca8facac6e344fd0f2440be8f"
 dependencies = [
+ "base64 0.22.1",
  "regex",
  "serde",
  "serde_json",
