@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use extism_pdk::{Error, WithReturnCode};
-use extism_pdk::{error, http, info, plugin_fn, var, FnResult, HttpRequest, Json};
-use interfaces::{FolderListResponse, PCloudCredentialsSettings, PCloudErrorResponse, PCloudFile, PCloudLinkResult, PCloudSettings, PCloudStatResult, PCloudUploadResult, TokenResponse};
+use extism_pdk::{error, http, plugin_fn, var, FnResult, HttpRequest, Json};
+use interfaces::{FolderListResponse, PCloudCredentialsSettings, PCloudFile, PCloudLinkResult, PCloudSettings, PCloudStatResult, PCloudUploadResult, TokenResponse};
 use rs_plugin_common_interfaces::provider::{RsProviderAddRequest, RsProviderAddResponse, RsProviderEntry, RsProviderPath};
 use rs_plugin_common_interfaces::request::RsRequestMethod;
 use rs_plugin_common_interfaces::{CredentialType, CustomParam, CustomParamTypes, PluginCredential, PluginInformation, PluginType, RsRequest, RsPluginRequest};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
@@ -87,7 +87,7 @@ pub fn infos_internal() -> PluginInformation {
     PluginInformation { 
         name: "pcloud".into(), 
         capabilities: vec![PluginType::Provider], 
-        version: 4,
+        version: 5,
         repo: Some("https://github.com/neckaros/rs-plugin-provider-pcloud".into()),
         interface_version: 1, 
         publisher: "neckaros".into(), 
@@ -173,40 +173,116 @@ pub fn get_oauth_url(settings: PCloudSettings) -> String {
     format!("https://my.pcloud.com/oauth2/authorize?response_type=code&client_id={}&state=#state#&redirect_uri=#redirecturi#", settings.client_id)
 }
 
+/// URL of a pCloud API method, with its parameters URL-encoded.
+fn api_url(hostname: &str, method: &str, params: &[(&str, &str)]) -> String {
+    let query = params.iter().map(|(key, value)| format!("{}={}", key, encode(value))).collect::<Vec<_>>().join("&");
+    format!("https://{}/{}?{}", hostname, method, query)
+}
+
 pub fn get_url(path: String, credential: &PluginCredential, params: HashMap<&str, String>) -> FnResult<RsRequest> {
     let pcloud_credential: PCloudCredentialsSettings = parse_credentials_settings(credential.settings.clone())?;
-
-    let params_string = params.into_iter().map(|(key, value)| format!("{}={}", key, encode(&value))).collect::<Vec<_>>().join("&");
-    //info!("{}?apikey={}&{}", url, token, params_string);
+    let mut params = params.into_iter().collect::<Vec<_>>();
+    params.sort();
+    let params = params.iter().map(|(key, value)| (*key, value.as_str())).collect::<Vec<_>>();
     Ok(RsRequest {
-        url: format!("https://{}{}?{}", pcloud_credential.hostname, path, params_string),
+        url: api_url(&pcloud_credential.hostname, path.trim_start_matches('/'), &params),
         headers: Some(vec![("authorization".to_owned(), format!("Bearer {}", credential.password.clone().unwrap_or_default()))]),
         method: RsRequestMethod::Post,
         ..Default::default()
     })
 }
 
+/// Status returned to the server for a pCloud error code (https://docs.pcloud.com/errors/).
+fn pcloud_error_status(code: u64) -> i32 {
+    match code {
+        // Log in required, log in failed, invalid access token.
+        1000 | 2000 | 2094 => 401,
+        // Access denied.
+        2003 => 403,
+        // Parent folder, folder or file not found.
+        2002 | 2005 | 2009 => 404,
+        // Too many login tries.
+        4000 => 429,
+        // Over quota.
+        2008 => 507,
+        // Internal error, internal upload error.
+        5000 | 5001 => 503,
+        _ => 500,
+    }
+}
+
+/// Reads a pCloud answer. pCloud reports errors in the body, as a non-zero `result`.
+fn parse_pcloud<T: DeserializeOwned>(body: &[u8], action: &str) -> FnResult<T> {
+    let value: Value = serde_json::from_slice(body).map_err(|_| {
+        error!("{}: unexpected pCloud answer: {}", action, String::from_utf8_lossy(body));
+        WithReturnCode::new(Error::msg(format!("{}: unexpected pCloud answer", action)), 502)
+    })?;
+    let code = value.get("result").and_then(Value::as_u64).unwrap_or(0);
+    if code != 0 {
+        let message = value.get("error").and_then(Value::as_str).unwrap_or("unknown pCloud error");
+        return Err(WithReturnCode::new(Error::msg(format!("{}: {}", action, message)), pcloud_error_status(code)));
+    }
+    serde_json::from_value(value).map_err(|parse_error| {
+        WithReturnCode::new(Error::msg(format!("{}: unable to read pCloud answer: {}", action, parse_error)), 502)
+    })
+}
+
+/// Calls a pCloud API method and reads its answer.
+fn pcloud_get<T: DeserializeOwned>(hostname: &str, token: Option<&str>, method: &str, params: &[(&str, &str)], action: &str) -> FnResult<T> {
+    let headers = token
+        .map(|token| BTreeMap::from([("authorization".to_owned(), format!("Bearer {}", token))]))
+        .unwrap_or_default();
+    let req = HttpRequest {
+        url: api_url(hostname, method, params),
+        headers,
+        method: Some("GET".into()),
+    };
+    let res = http::request::<()>(&req, None).map_err(|request_error| {
+        WithReturnCode::new(Error::msg(format!("{}: unable to reach pCloud: {}", action, request_error)), 502)
+    })?;
+    parse_pcloud(&res.body(), action)
+}
+
+/// pCloud parameter for a file: a path when the source starts with `/` (inside `root`), its id otherwise.
+fn file_param(root: &str, source: &str) -> (&'static str, String) {
+    if source.starts_with('/') {
+        ("path", format!("{}{}", root.trim_end_matches('/'), source))
+    } else {
+        ("fileid", source.to_string())
+    }
+}
+
+/// pCloud parameter for a folder: a path when the source starts with `/`, its id otherwise (`0` is the root).
+fn folder_param(source: &str) -> (&'static str, String) {
+    if source.starts_with('/') {
+        ("path", source.to_string())
+    } else if source.is_empty() {
+        ("folderid", "0".to_string())
+    } else {
+        ("folderid", source.to_string())
+    }
+}
+
+/// Hostname and access token of the request's credential.
+fn connection(credential: Option<PluginCredential>) -> FnResult<(String, String)> {
+    let credential = credential.ok_or(Error::msg("Token not provided"))?;
+    let token = credential.password.ok_or(Error::msg("Token not provided"))?;
+    let pcloud_credential = parse_credentials_settings(credential.settings)?;
+    Ok((pcloud_credential.hostname, token))
+}
+
 #[plugin_fn]
 pub fn upload_request(Json(settings): Json<RsPluginRequest<RsProviderAddRequest>>) -> FnResult<Json<RsProviderAddResponse>> {
     let credential = settings.credential.ok_or(Error::msg("No code provided"))?;
+    let pcloud_credential = parse_credentials_settings(credential.settings.clone())?;
 
     // Ensure the target folder exists
-    let create_folder_req = get_url(
-        "/createfolderifnotexists".to_string(),
-        &credential,
-        HashMap::from([("path", settings.request.root.clone())]))?;
-    let http_req = HttpRequest {
-        url: create_folder_req.url,
-        headers: create_folder_req.headers.unwrap_or_default().into_iter().collect(),
-        method: Some("GET".into()),
-    };
-    let res = http::request::<()>(&http_req, None)?;
-    if let Ok(err_response) = res.json::<PCloudErrorResponse>() {
-        if err_response.result != 0 {
-            error!("create folder error: {:?}", err_response);
-            return Err(WithReturnCode::new(Error::msg(format!("Error creating folder: {}", err_response.error)), 500));
-        }
-    }
+    pcloud_get::<Value>(
+        &pcloud_credential.hostname,
+        credential.password.as_deref(),
+        "createfolderifnotexists",
+        &[("path", settings.request.root.as_str())],
+        "Error creating folder")?;
 
     let request: RsRequest = get_url(
         "/uploadfile".to_string(),
@@ -223,98 +299,53 @@ pub fn upload_request(Json(settings): Json<RsPluginRequest<RsProviderAddRequest>
 
 #[plugin_fn]
 pub fn upload_response(Json(settings): Json<RsPluginRequest<String>>) -> FnResult<Json<RsProviderEntry>> {
-    if let Ok(response) = serde_json::from_str::<PCloudUploadResult>(&settings.request) {
-        let file = response.metadata.first().ok_or(Error::msg("unable to get file from response"))?.clone();
-        Ok(Json(file.into()))
-    } else if let Ok(json) = serde_json::from_str::<PCloudErrorResponse>(&settings.request) {
-        error!("upload error: {:?}", json);
-        Err(WithReturnCode::new(Error::msg(format!("Upload error: {}", json.error)), 500))
-    } else {
-        error!("upload unknown response: {}", &settings.request);
-        Err(WithReturnCode::new(Error::msg("Error parsing upload response"), 500))
-    }
+    let response: PCloudUploadResult = parse_pcloud(settings.request.as_bytes(), "Upload error")?;
+    let file = response.metadata.into_iter().next().ok_or(WithReturnCode::new(Error::msg("Upload error: pCloud returned no file"), 502))?;
+    Ok(Json(file.into()))
 }
 
 #[plugin_fn]
 pub fn download_request(Json(request): Json<RsPluginRequest<RsProviderPath>>) -> FnResult<Json<RsRequest>> {
-
-    let credentials = request.credential.ok_or(Error::msg("Token not provided"))?;
-    let token = credentials.password.ok_or(Error::msg("Token not provided"))?;
-    let pcloud_credential = parse_credentials_settings(credentials.settings)?;
+    let (hostname, token) = connection(request.credential)?;
     let source = request.request.source;
     let root = request.request.root.unwrap_or_else(|| "/".to_string());
-    let cache_key = download_link_cache_key(&pcloud_credential.hostname, &token, &root, &source);
+    let cache_key = download_link_cache_key(&hostname, &token, &root, &source);
 
     if let Some(link) = cached_download_link(&cache_key) {
         return Ok(Json(link.into()));
     }
 
-    let url = if source.starts_with("/") {
-        format!("https://{}/getfilelink?path={}{}", pcloud_credential.hostname, root, source)
-    } else {
-        format!("https://{}/getfilelink?fileid={}", pcloud_credential.hostname, source)
-    }; 
-    let req = HttpRequest {
-        url,
-        headers: BTreeMap::from([("authorization".to_owned(), format!("Bearer {}", token))]),
-        method: Some("GET".into()),
-    };
-
-    let res = http::request::<()>(&req, None)?;
-    if let Ok(json) = res.json::<PCloudLinkResult>() {
-        cache_download_link(&cache_key, &json);
-        let result: RsRequest = json.into();
-        Ok(Json(result))
-    } else if  let Ok(json) = res.json::<PCloudErrorResponse>() {
-        error!("request error: {:?}", json);
-        Err(WithReturnCode::new(Error::msg(format!("Error fetching folder content: {}", json.error)), 500))
-    } else {
-        info!("Content: {:?}", String::from_utf8_lossy(&res.body()));
-        Err(WithReturnCode::new(Error::msg(format!("Error parsing result: {:?}", res.json::<PCloudLinkResult>())), 500))
+    let (key, value) = file_param(&root, &source);
+    let link: PCloudLinkResult = pcloud_get(&hostname, Some(&token), "getfilelink", &[(key, value.as_str())], "Error getting file link")?;
+    if link.hosts.is_empty() {
+        return Err(WithReturnCode::new(Error::msg("Error getting file link: pCloud returned no host"), 502));
     }
+    cache_download_link(&cache_key, &link);
+    Ok(Json(link.into()))
 }
 
 
 #[plugin_fn]
 pub fn remove_file(Json(request): Json<RsPluginRequest<RsProviderPath>>) -> FnResult<()> {
-
-    let credentials = request.credential.ok_or(Error::msg("Token not provided"))?;
-    let token = credentials.password.ok_or(Error::msg("Token not provided"))?;
-    let pcloud_credential = parse_credentials_settings(credentials.settings)?;
+    let (hostname, token) = connection(request.credential)?;
     let source = request.request.source;
     let root = request.request.root.unwrap_or_else(|| "/".to_string());
-    let cache_key = download_link_cache_key(&pcloud_credential.hostname, &token, &root, &source);
+    let cache_key = download_link_cache_key(&hostname, &token, &root, &source);
 
-
-    let url = if source.starts_with("/") {
-        format!("https://{}/deletefile?path={}{}", pcloud_credential.hostname, root, source)
-    } else {
-        format!("https://{}/deletefile?fileid={}", pcloud_credential.hostname, source)
-    }; 
-    let req = HttpRequest {
-        url,
-        headers: BTreeMap::from([("authorization".to_owned(), format!("Bearer {}", token))]),
-        method: Some("GET".into()),
-    };
-
-    let res = http::request::<()>(&req, None)?;
-    if res.json::<PCloudStatResult>().is_ok() {
+    let (key, value) = file_param(&root, &source);
+    let result = pcloud_get::<Value>(&hostname, Some(&token), "deletefile", &[(key, value.as_str())], "Error deleting file");
+    // A file already gone (404) has no link worth keeping either.
+    if result.as_ref().map_or_else(|error| error.1 == 404, |_| true) {
         evict_cached_download_link(&cache_key);
-        Ok(())
-    } else if  let Ok(json) = res.json::<PCloudErrorResponse>() {
-        error!("request error: {:?}", json);
-        Err(WithReturnCode::new(Error::msg(format!("Error deleting file: {}", json.error)), 500))
-    } else {
-        info!("Content: {:?}", String::from_utf8_lossy(&res.body()));
-        Err(WithReturnCode::new(Error::msg(format!("Error parsing result: {:?}", res.json::<PCloudStatResult>())), 500))
     }
+    result.map(|_| ())
 }
 
 #[plugin_fn]
 pub fn exchange_token(Json(settings): Json<RsPluginRequest<HashMap<String, String>>>) -> FnResult<Json<PluginCredential>> {
     let code = settings.request.get("code").ok_or(Error::msg("No code provided"))?;
     let hostname = settings.request.get("hostname").ok_or(Error::msg("No hostname provided"))?;
-    let locationid = settings.request.get("locationid").ok_or(Error::msg("No hostname provided"))?;
+    let locationid = settings.request.get("locationid").ok_or(Error::msg("No locationid provided"))?;
     let plugin_settings = settings_from_value(settings.plugin_settings)?;
 
     let cred_settings = PCloudCredentialsSettings {
@@ -322,7 +353,6 @@ pub fn exchange_token(Json(settings): Json<RsPluginRequest<HashMap<String, Strin
         locationid: locationid.to_string()
     };
 
-    info!("Token Code: {:?}", code);
     let result = exchange_token_internal(hostname, code, DEFAULT_CLIENT_ID, DEFAULT_CLIENT_SECRET)?;
 
     let cred = PluginCredential {
@@ -338,106 +368,37 @@ pub fn exchange_token(Json(settings): Json<RsPluginRequest<HashMap<String, Strin
 }
 
 fn exchange_token_internal(hostname: &str, code: &str, client_id: &str, client_secret: &str) -> FnResult<TokenResponse> {
-    let url = format!("https://{}/oauth2_token?client_id={}&client_secret={}&code={}", hostname, client_id, client_secret, code);
-
-    let req = HttpRequest {
-        url,
-        headers: Default::default(),
-        method: Some("GET".into()),
-    };
-
-
-    let res = http::request::<()>(&req, None);
-
-
-    if let Ok(res) = res {
-
-        if let Ok(json) = res.json::<TokenResponse>() {
-            info!("request result: {:?}", json);
-            Ok(json)
-        } else if  let Ok(json) = res.json::<PCloudErrorResponse>() {
-            error!("request error: {:?}", json);
-            Err(WithReturnCode::new(Error::msg(format!("Error getting token: {}", json.error)), 500))
-        } else {
-            Err(WithReturnCode::new(Error::msg("Error getting token".to_string()), 500))
-        }
-   
-
-    } else {
-        Err(WithReturnCode::new(Error::msg("Error getting token".to_string()), 500))
-    }
-
-
+    pcloud_get(
+        hostname,
+        None,
+        "oauth2_token",
+        &[("client_id", client_id), ("client_secret", client_secret), ("code", code)],
+        "Error getting token")
 }
 
 #[plugin_fn]
 pub fn list_path(Json(request): Json<RsPluginRequest<RsProviderPath>>) -> FnResult<Json<Vec<RsProviderEntry>>> {
-    let credentials = request.credential.ok_or(Error::msg("Token not provided"))?;
-    let token = credentials.password.ok_or(Error::msg("Token not provided"))?;
-    let pcloud_credential = parse_credentials_settings(credentials.settings)?;
-    //let plugin_settings = settings_from_value(request.plugin_settings)?;
+    let (hostname, token) = connection(request.credential)?;
 
-    let paths = list_path_internal(&pcloud_credential.hostname, &token, &request.request.source)?;
-    
+    let paths = list_path_internal(&hostname, &token, &request.request.source)?;
+
     let entries = paths.into_iter().map(|p| p.into()).collect::<Vec<RsProviderEntry>>();
     Ok(Json(entries))
 }
 fn list_path_internal(hostname: &str, token: &str, path: &str) -> FnResult<Vec<PCloudFile>> {
-    let url = format!("https://{}/listfolder?folderid={}", hostname, path);
-    let req = HttpRequest {
-        url,
-        headers: BTreeMap::from([("authorization".to_owned(), format!("Bearer {}", token))]),
-        method: Some("GET".into()),
-    };
-
-
-    let res = http::request::<()>(&req, None);
-
-    if let Ok(res) = res {
-        if let Ok(json) = res.json::<FolderListResponse>() {
-            Ok(json.metadata.contents)
-        } else if  let Ok(json) = res.json::<PCloudErrorResponse>() {
-            error!("request error: {:?}", json);
-            Err(WithReturnCode::new(Error::msg(format!("Error fetching folder content: {}", json.error)), 500))
-        } else {
-            info!("Content: {:?}", String::from_utf8_lossy(&res.body()));
-            Err(WithReturnCode::new(Error::msg(format!("Error parsing result: {:?}", res.json::<FolderListResponse>())), 500))
-        }
-   
-
-    } else {
-        Err(WithReturnCode::new(Error::msg("Error listing paths".to_string()), 500))
-    }
-
-
+    let (key, value) = folder_param(path);
+    let response: FolderListResponse = pcloud_get(hostname, Some(token), "listfolder", &[(key, value.as_str())], "Error fetching folder content")?;
+    Ok(response.metadata.contents)
 }
 
 #[plugin_fn]
 pub fn file_info(Json(request): Json<RsPluginRequest<RsProviderPath>>) -> FnResult<Json<RsProviderEntry>> {
+    let (hostname, token) = connection(request.credential)?;
+    let root = request.request.root.unwrap_or_else(|| "/".to_string());
 
-    let credentials = request.credential.ok_or(Error::msg("Token not provided"))?;
-    let token = credentials.password.ok_or(Error::msg("Token not provided"))?;
-    let pcloud_credential = parse_credentials_settings(credentials.settings)?;
-
-
-    let url = format!("https://{}/stat?fileid={}", pcloud_credential.hostname, request.request.source);
-    let req = HttpRequest {
-        url,
-        headers: BTreeMap::from([("authorization".to_owned(), format!("Bearer {}", token))]),
-        method: Some("GET".into()),
-    };
-
-    let res = http::request::<()>(&req, None)?;
-    if let Ok(json) = res.json::<PCloudStatResult>() {
-        let result: RsProviderEntry = json.metadata.into();
-        Ok(Json(result))
-    } else if  let Ok(json) = res.json::<PCloudErrorResponse>() {
-        error!("request error: {:?}", json);
-        Err(WithReturnCode::new(Error::msg(format!("Error fetching folder content: {}", json.error)), 500))
-    } else {
-        info!("Content: {:?}", String::from_utf8_lossy(&res.body()));
-        Err(WithReturnCode::new(Error::msg(format!("Error parsing result: {:?}", res.json::<PCloudStatResult>())), 500))
-    }
+    let (key, value) = file_param(&root, &request.request.source);
+    let stat: PCloudStatResult = pcloud_get(&hostname, Some(&token), "stat", &[(key, value.as_str())], "Error fetching file info")?;
+    Ok(Json(stat.metadata.into()))
 }
 
 
@@ -446,22 +407,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_oauth() -> Result<(), Box<dyn std::error::Error>> {
-        let folders = list_path_internal("eapi.pcloud.com", "xxx", "/");
+    fn test_url() -> Result<(), Box<dyn std::error::Error>> {
+        let credential = "{\"kind\": \"oauth\", \"password\": \"pwd\", \"settings\": {\"hostname\": \"eapi.pcloud.com\", \"locationid\": \"2\"}}";
+        let credential: PluginCredential = serde_json::from_str(credential)?;
 
+        let request = get_url("/testpath".to_owned(), &credential, HashMap::from([("test", "toto & co".to_owned()), ("a", "1".to_owned())])).unwrap();
+        assert_eq!("https://eapi.pcloud.com/testpath?a=1&test=toto%20%26%20co", request.url);
+        assert_eq!(Some(vec![("authorization".to_owned(), "Bearer pwd".to_owned())]), request.headers);
         Ok(())
     }
 
     #[test]
-    fn test_url() -> Result<(), Box<dyn std::error::Error>> {
-        let credential = "{\"kind\": \"oauth\", \"password\": \"pwd\", \"settings\": {\"location\": 1}}";
-        let credential: PluginCredential = serde_json::from_str(credential)?;
+    fn files_are_addressed_by_path_inside_root_or_by_id() {
+        assert_eq!(("path", "/Redseat/a b.cbz".to_string()), file_param("/Redseat/", "/a b.cbz"));
+        assert_eq!(("path", "/a.cbz".to_string()), file_param("/", "/a.cbz"));
+        assert_eq!(("fileid", "123".to_string()), file_param("/Redseat", "123"));
+        assert_eq!(("folderid", "0".to_string()), folder_param(""));
+        assert_eq!(("folderid", "42".to_string()), folder_param("42"));
+        assert_eq!(("path", "/Redseat".to_string()), folder_param("/Redseat"));
+        assert_eq!("https://eapi.pcloud.com/deletefile?path=%2Fa%20%23b.cbz", api_url("eapi.pcloud.com", "deletefile", &[("path", "/a #b.cbz")]));
+    }
 
-        let request = get_url("/testpath".to_owned(), &credential, HashMap::from([("test", "toto".to_owned())])).unwrap();
-        assert_eq!("https://api.pcloud.com/testpath?test=toto", request.url);
-        assert_eq!(Some(vec![("authorization".to_owned(), "Bearer pwd".to_owned())]), request.headers);
-        println!("urk: {:?}", request);
-        Ok(())
+    #[test]
+    fn pcloud_errors_keep_their_meaning() {
+        let missing = parse_pcloud::<Value>(br#"{"result": 2009, "error": "File not found."}"#, "Error deleting file").unwrap_err();
+        assert_eq!(404, missing.1);
+        assert_eq!("Error deleting file: File not found.", missing.0.to_string());
+
+        let token = parse_pcloud::<Value>(br#"{"result": 2094, "error": "Invalid 'access_token' provided."}"#, "Error").unwrap_err();
+        assert_eq!(401, token.1);
+        let other = parse_pcloud::<Value>(br#"{"result": 1234, "error": "Other"}"#, "Error").unwrap_err();
+        assert_eq!(500, other.1);
+        let not_json = parse_pcloud::<Value>(b"<html>", "Error").unwrap_err();
+        assert_eq!(502, not_json.1);
+
+        let token: TokenResponse = parse_pcloud(br#"{"result": 0, "access_token": "abc"}"#, "Error").unwrap();
+        assert_eq!("abc", token.access_token);
+        let upload: PCloudUploadResult = parse_pcloud(br#"{"result": 0, "metadata": [{"name": "a", "isfolder": false, "fileid": 7}]}"#, "Error").unwrap();
+        assert_eq!(Some(7), upload.metadata[0].fileid);
     }
 
     #[test]

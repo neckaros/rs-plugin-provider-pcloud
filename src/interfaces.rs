@@ -37,15 +37,6 @@ pub struct TokenResponse {
 
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
-#[serde(rename_all = "camelCase")] 
-pub struct PCloudErrorResponse {
-
-    pub result: u16,
-    
-    pub error: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
 #[serde(rename_all = "snake_case")] 
 pub struct FolderListResponse {
     pub metadata: FolderMetadata,
@@ -106,7 +97,9 @@ impl From<PCloudFile> for RsProviderEntry {
 pub struct PCloudUploadResult {
     pub result: i64,
     pub metadata: Vec<PCloudFile>,
+    #[serde(default)]
     pub checksums: Vec<PCloudChecksum>,
+    #[serde(default)]
     pub fileids: Vec<i64>,
 }
 
@@ -140,7 +133,7 @@ pub struct PCloudLinkResult {
 impl From<PCloudLinkResult> for RsRequest {
     fn from(value: PCloudLinkResult) -> Self {
         RsRequest {
-            url: format!("https://{}{}",value.hosts.first().unwrap(), value.path),
+            url: format!("https://{}{}", value.hosts.first().map(String::as_str).unwrap_or_default(), value.path),
             permanent: false,
             method: RsRequestMethod::Get,
             status: RsRequestStatus::FinalPrivate,
