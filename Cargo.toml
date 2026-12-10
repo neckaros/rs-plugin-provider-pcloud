@@ -1,10 +1,10 @@
 [package]
 name = "rs-plugin-provider-pcloud"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 
 [lib]
-crate_type = ["cdylib"]
+crate-type = ["cdylib"]
 
 [dependencies]
 rs-plugin-common-interfaces = "0.25.3"
