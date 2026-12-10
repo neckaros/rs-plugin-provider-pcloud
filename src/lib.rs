@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, HashMap};
 
 use extism_pdk::{Error, WithReturnCode};
-use extism_pdk::{error, http, plugin_fn, var, FnResult, HttpRequest, Json};
+use extism_pdk::{error, host_fn, http, plugin_fn, FnResult, HttpRequest, Json};
 use interfaces::{FolderListResponse, PCloudCredentialsSettings, PCloudFile, PCloudLinkResult, PCloudSettings, PCloudStatResult, PCloudUploadResult, TokenResponse};
 use rs_plugin_common_interfaces::provider::{RsProviderAddRequest, RsProviderAddResponse, RsProviderEntry, RsProviderPath};
 use rs_plugin_common_interfaces::request::RsRequestMethod;
 use rs_plugin_common_interfaces::{CredentialType, CustomParam, CustomParamTypes, PluginCredential, PluginInformation, PluginType, RsRequest, RsPluginRequest};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
@@ -14,65 +14,24 @@ use urlencoding::encode;
 pub mod interfaces;
 
 const DOWNLOAD_LINK_EXPIRY_MARGIN: Duration = Duration::seconds(60);
-const DOWNLOAD_LINK_CACHE_CAPACITY: usize = 32;
-const DOWNLOAD_LINK_CACHE_VARIABLE: &str = "pcloud-download-links-v1";
 
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedDownloadLink {
+/// Argument of the server's `rs_cache_set` host function.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheSet {
     key: String,
-    link: PCloudLinkResult,
-    last_used: u64,
+    value: String,
+    ttl_seconds: u64,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct DownloadLinkCache {
-    entries: Vec<CachedDownloadLink>,
-    sequence: u64,
+// Server cache shared by every instance of the plugin (redseat_rust docs/PLUGINS.md).
+#[host_fn]
+extern "ExtismHost" {
+    fn rs_cache_get(key: String) -> Json<Option<String>>;
+    fn rs_cache_set(entry: Json<CacheSet>);
+    fn rs_cache_remove(key: String);
 }
 
-impl DownloadLinkCache {
-    fn sweep_expired(&mut self, now: OffsetDateTime) {
-        self.entries.retain(|entry| download_link_is_reusable(&entry.link, now));
-    }
-
-    fn next_sequence(&mut self) -> u64 {
-        self.sequence = self.sequence.wrapping_add(1);
-        self.sequence
-    }
-
-    fn get(&mut self, key: &str, now: OffsetDateTime) -> Option<PCloudLinkResult> {
-        self.sweep_expired(now);
-        let position = self.entries.iter().position(|entry| entry.key == key)?;
-        let sequence = self.next_sequence();
-        self.entries[position].last_used = sequence;
-        Some(self.entries[position].link.clone())
-    }
-
-    fn insert(&mut self, key: String, link: PCloudLinkResult, now: OffsetDateTime) {
-        self.sweep_expired(now);
-        if !download_link_is_reusable(&link, now) {
-            return;
-        }
-        let sequence = self.next_sequence();
-        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) {
-            entry.link = link;
-            entry.last_used = sequence;
-            return;
-        }
-        if self.entries.len() >= DOWNLOAD_LINK_CACHE_CAPACITY {
-            if let Some((position, _)) = self.entries.iter().enumerate().min_by_key(|(_, entry)| entry.last_used) {
-                self.entries.swap_remove(position);
-            }
-        }
-        self.entries.push(CachedDownloadLink { key, link, last_used: sequence });
-    }
-
-    fn remove(&mut self, key: &str) -> bool {
-        let previous_len = self.entries.len();
-        self.entries.retain(|entry| entry.key != key);
-        self.entries.len() != previous_len
-    }
-}
 #[plugin_fn]
 pub fn infos() -> FnResult<Json<PluginInformation>> {
     Ok(Json(
@@ -87,7 +46,7 @@ pub fn infos_internal() -> PluginInformation {
     PluginInformation { 
         name: "pcloud".into(), 
         capabilities: vec![PluginType::Provider], 
-        version: 5,
+        version: 6,
         repo: Some("https://github.com/neckaros/rs-plugin-provider-pcloud".into()),
         interface_version: 1, 
         publisher: "neckaros".into(), 
@@ -115,39 +74,36 @@ fn download_link_is_reusable(link: &PCloudLinkResult, now: OffsetDateTime) -> bo
     link.expires > now + DOWNLOAD_LINK_EXPIRY_MARGIN
 }
 
-fn load_download_link_cache() -> DownloadLinkCache {
-    var::get::<String>(DOWNLOAD_LINK_CACHE_VARIABLE)
-        .ok()
-        .flatten()
-        .and_then(|cached| serde_json::from_str(&cached).ok())
-        .unwrap_or_default()
-}
-
-fn save_download_link_cache(cache: &DownloadLinkCache) {
-    if let Ok(serialized) = serde_json::to_string(cache) {
-        if let Err(cache_error) = var::set(DOWNLOAD_LINK_CACHE_VARIABLE, serialized) {
-            error!("Unable to cache pCloud download links: {:?}", cache_error);
-        }
-    }
+/// Seconds a link stays worth caching: until the expiry margin.
+fn download_link_ttl(link: &PCloudLinkResult, now: OffsetDateTime) -> u64 {
+    (link.expires - DOWNLOAD_LINK_EXPIRY_MARGIN - now).whole_seconds().max(0) as u64
 }
 
 fn cached_download_link(cache_key: &str) -> Option<PCloudLinkResult> {
-    let mut cache = load_download_link_cache();
-    let link = cache.get(cache_key, OffsetDateTime::now_utc());
-    save_download_link_cache(&cache);
-    link
+    let Json(cached) = unsafe { rs_cache_get(cache_key.to_string()) }
+        .map_err(|cache_error| error!("Unable to read cached pCloud link: {:?}", cache_error))
+        .ok()?;
+    let link: PCloudLinkResult = serde_json::from_str(&cached?).ok()?;
+    download_link_is_reusable(&link, OffsetDateTime::now_utc()).then_some(link)
 }
 
 fn cache_download_link(cache_key: &str, link: &PCloudLinkResult) {
-    let mut cache = load_download_link_cache();
-    cache.insert(cache_key.to_string(), link.clone(), OffsetDateTime::now_utc());
-    save_download_link_cache(&cache);
+    let ttl_seconds = download_link_ttl(link, OffsetDateTime::now_utc());
+    let Ok(value) = serde_json::to_string(link) else {
+        return;
+    };
+    if ttl_seconds == 0 {
+        return;
+    }
+    let entry = CacheSet { key: cache_key.to_string(), value, ttl_seconds };
+    if let Err(cache_error) = unsafe { rs_cache_set(Json(entry)) } {
+        error!("Unable to cache pCloud link: {:?}", cache_error);
+    }
 }
 
 fn evict_cached_download_link(cache_key: &str) {
-    let mut cache = load_download_link_cache();
-    if cache.remove(cache_key) {
-        save_download_link_cache(&cache);
+    if let Err(cache_error) = unsafe { rs_cache_remove(cache_key.to_string()) } {
+        error!("Unable to drop cached pCloud link: {:?}", cache_error);
     }
 }
 
@@ -486,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn download_link_cache_sweeps_expired_entries_and_evicts_lru() {
+    fn download_links_are_cached_until_the_expiry_margin() {
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let link = |expires| PCloudLinkResult {
             result: 0,
@@ -494,22 +450,8 @@ mod tests {
             expires,
             hosts: vec!["example.test".to_string()],
         };
-        let mut cache = DownloadLinkCache::default();
-        cache.insert("expired".to_string(), link(now + Duration::seconds(30)), now);
-        for index in 0..DOWNLOAD_LINK_CACHE_CAPACITY {
-            cache.insert(index.to_string(), link(now + Duration::hours(1)), now);
-        }
-        assert_eq!(cache.entries.len(), DOWNLOAD_LINK_CACHE_CAPACITY);
-        assert!(cache.entries.iter().all(|entry| entry.key != "expired"));
-
-        assert!(cache.get("0", now).is_some());
-        cache.insert("new".to_string(), link(now + Duration::hours(1)), now);
-        assert_eq!(cache.entries.len(), DOWNLOAD_LINK_CACHE_CAPACITY);
-        assert!(cache.entries.iter().any(|entry| entry.key == "0"));
-        assert!(cache.entries.iter().all(|entry| entry.key != "1"));
-
-        assert!(cache.remove("0"));
-        assert!(cache.entries.iter().all(|entry| entry.key != "0"));
-        assert!(!cache.remove("missing"));
+        assert_eq!(3540, download_link_ttl(&link(now + Duration::hours(1)), now));
+        assert_eq!(0, download_link_ttl(&link(now + Duration::seconds(30)), now));
     }
+
 }
