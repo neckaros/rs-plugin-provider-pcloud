@@ -1797,9 +1797,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.53.0"
+version = "0.59.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82ed65090cb0379f659f0d02c27c17b31a5ed78ca8facac6e344fd0f2440be8f"
+checksum = "f924d1c7718af4097f5f4fc7c7e890c5d7272af0cb251aa43208e441b4c01f80"
 dependencies = [
  "base64 0.22.1",
  "regex",
@@ -1812,7 +1812,7 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-provider-pcloud"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "extism",
  "extism-pdk",
